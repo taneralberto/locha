@@ -15,6 +15,7 @@ import { DebtCapture1788566400000 } from './migrations/1788566400000-DebtCapture
 import { TelegramHistory1791158400000 } from './migrations/1791158400000-TelegramHistory';
 import { ExpenseCorrection1792000000000 } from './migrations/1792000000000-ExpenseCorrection';
 import { TelegramButtons1793000000000 } from './migrations/1793000000000-TelegramButtons';
+import { CapturePromptPointer1794000000000 } from './migrations/1794000000000-CapturePromptPointer';
 
 /** Tablas que debe tener una base valida del proyecto. */
 const EXPECTED_TABLES = [
@@ -227,6 +228,15 @@ export function validateDatabase(path: string): void {
     ) {
       throw new Error(
         `La base "${path}" no tiene el esquema esperado B9: las columnas de los botones inline y su migracion requieren B8, B7, B6, B5, B4, B3, B2 y B1.`,
+      );
+    }
+    // La columna que apunta al prompt vigente del borrador va junto a su migracion:
+    // B10 exige B9.
+    const hasB10 = appliedNames.includes(new CapturePromptPointer1794000000000().name);
+    const hasPromptPointer = captureColumns.some((column) => column.name === 'promptEventId');
+    if (hasPromptPointer !== hasB10 || (hasB10 && !hasB9)) {
+      throw new Error(
+        `La base "${path}" no tiene el esquema esperado B10: la columna promptEventId del borrador y su migracion requieren B9, B8, B7, B6, B5, B4, B3, B2 y B1.`,
       );
     }
     const pending = EXPECTED_MIGRATIONS.filter((migration) => !appliedNames.includes(migration));

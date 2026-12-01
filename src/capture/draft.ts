@@ -3,6 +3,7 @@ import { CURRENCY_CODES, Currency, isCurrency, parseAmount } from '../domain/mon
 import { AccountOption, PendingOperation } from '../interpreter/interpreter';
 import { Capture, CaptureKind, CaptureState } from './capture.entity';
 import { DebtDraft, FULL_AUTHORIZATION_VERSION, parseDebtDraft } from './debt-draft';
+import { DraftOption } from './draft-prompt';
 
 /** Longitud maxima del importe guardado: un importe mas largo no es un importe. */
 const MAX_AMOUNT_LENGTH = 40;
@@ -51,11 +52,15 @@ export type DraftState = 'awaiting_details' | 'awaiting_confirmation';
 /**
  * Borrador preparado: su contenido, el estado que deja y la respuesta al usuario.
  * Quien lo prepara **no lo guarda**: solo lo describe.
+ *
+ * `options` son las opciones que el prompt ofrece (la moneda o la cuenta): solo hay
+ * opciones cuando lo que falta se puede elegir con un boton.
  */
 export interface DraftResult {
   draft: Draft;
   state: DraftState;
   reply: string;
+  options?: DraftOption[];
 }
 
 /** El borrador vivo de una conversacion: su contenido y el estado que tiene. */

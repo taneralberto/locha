@@ -71,54 +71,102 @@ export const TECHNICAL_FALLBACK =
   'Esa respuesta guarda datos tecnicos que no se muestran. Consulta los datos actuales con /recent, /balances, /debts o /summary.';
 
 /**
+ * El texto ya saneado y **lo que el saneado hizo**, con señales explicitas.
+ *
+ * La señal importa: si se quitó contenido, lo que sale al chat **no es** lo que se
+ * revisó (una cuenta puede quedar con otro nombre, por ejemplo). No hay que
+ * compararlo a mano ni adivinarlo: el saneado lo dice.
+ */
+export interface SanitizedText {
+  /** El texto que sale al chat. */
+  text: string;
+  /** `true` si el texto cambió: lo que se guarda no es lo que se ve. */
+  changed: boolean;
+  /**
+   * `true` si se quitó contenido: un token (un identificador, el valor de una clave)
+   * o una linea entera. Normalizar espacios **no** es quitar contenido: el resumen
+   * sigue siendo el mismo, con otra sangria.
+   */
+  lostContent: boolean;
+}
+
+/**
  * Quita los identificadores tecnicos de una respuesta. Si el texto es solo tecnico (el
  * JSON de una entidad), se sustituye por un aviso: no se enseña ni un id ni un campo
  * interno.
  */
 export function sanitizeTelegramText(text: string): string {
+  return sanitizeTelegramTextDetailed(text).text;
+}
+
+/**
+ * Igual que `sanitizeTelegramText`, pero además dice **si** el texto cambió y si se
+ * quitó contenido.
+ *
+ * Quitar contenido es lo grave: el texto que sale ya no es el que se reviso (una
+ * cuenta con una clave puede quedar con otro nombre, por ejemplo). Normalizar
+ * espacios no lo es: el resumen sigue siendo el mismo.
+ */
+export function sanitizeTelegramTextDetailed(text: string): SanitizedText {
   if (text.trim().length === 0) {
-    return text;
+    return { text, changed: false, lostContent: false };
   }
   if (hasTechnicalPayload(text)) {
-    return TECHNICAL_FALLBACK;
+    return { text: TECHNICAL_FALLBACK, changed: true, lostContent: true };
   }
   // El error de dominio que repite la clave se cuenta **sobre el texto entero**: la
   // clave es arbitraria y puede traer saltos de linea.
   const withoutKeyError = text.replace(KEY_ERROR, KEY_ERROR_TEXT);
+  // Ese error repite la clave del usuario: quitarla es quitar contenido.
+  let lost = withoutKeyError !== text;
   const lines = withoutKeyError.split('\n');
   const kept: string[] = [];
   for (const line of lines) {
     const cleaned = cleanLine(line);
-    if (cleaned === null) {
+    if (cleaned.lost) {
+      lost = true;
+    }
+    if (cleaned.text === null) {
       continue;
     }
-    kept.push(cleaned);
+    kept.push(cleaned.text);
   }
   const result = kept.join('\n');
   // Una respuesta que se queda sin contenido no se envia: se manda el aviso.
-  return result.trim().length === 0 ? TECHNICAL_FALLBACK : result;
+  if (result.trim().length === 0) {
+    return { text: TECHNICAL_FALLBACK, changed: true, lostContent: true };
+  }
+  return { text: result, changed: result !== text, lostContent: lost };
 }
 
 /**
- * Limpia una linea. Devuelve `null` cuando la linea se queda sin contenido: una linea
- * que solo era un identificador no dice nada.
+ * Limpia una linea. `text` es `null` cuando la linea se queda sin contenido: una linea
+ * que solo era un identificador no dice nada. `lost` dice si se quito contenido (no
+ * solo espacios).
  */
-function cleanLine(line: string): string | null {
-  const cleaned = redactLabelledKeys(line)
+function cleanLine(line: string): { text: string | null; lost: boolean } {
+  const redacted = redactLabelledKeys(line);
+  const withoutIds = redacted.text
     .replace(LABELLED_ID, '')
     .replace(APP_KEY, '')
-    .replace(ID_TOKEN, '')
+    .replace(ID_TOKEN, '');
+  const lost = redacted.lost || withoutIds !== redacted.text;
+  // Normalizar espacios **dentro** de la linea cambiaria el texto (una cuenta con
+  // dos espacios dejaria de existir). Solo se hace donde ya se quito algo, para tapar
+  // el hueco que dejo la quitar.
+  const spaced = lost ? withoutIds.replace(/[ \t]{2,}/g, ' ') : withoutIds;
+  const cleaned = spaced
     .replace(/\s+([.,;:])/g, '$1')
-    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/^[ \t]{2,}/, ' ')
     .replace(/[ \t]+$/, '');
   if (cleaned.trim().length === 0 && line.trim().length > 0) {
-    return null;
+    return { text: null, lost: true };
   }
   // Una linea que se queda solo con una etiqueta tecnica ya no dice nada.
   if (/^\s*(?:movimiento|deuda|pago|id|uuid|referencia)\s*:\s*$/i.test(cleaned)) {
-    return null;
+    return { text: null, lost: true };
   }
-  return cleaned;
+  return { text: cleaned, lost };
 }
 
 /**
@@ -127,17 +175,22 @@ function cleanLine(line: string): string | null {
  * dentro; sin comillas, hasta el espacio. Si el valor no se puede delimitar, se quita
  * desde la etiqueta hasta el final de la linea: es mejor quitar de mas que dejar parte
  * de la clave a la vista. El resto de la linea (importes, nombres) se conserva.
+ *
+ * Quitar el valor de una clave **es quitar contenido**: el texto que sale ya no es el
+ * que se reviso (una cuenta llamada «Caja clave:privada» puede quedar como «Caja»).
  */
-function redactLabelledKeys(line: string): string {
+function redactLabelledKeys(line: string): { text: string; lost: boolean } {
   const label = /\b(?:sourceKey|clave|key)\s*[:=]\s*/gi;
   let result = '';
   let rest = line;
+  let lost = false;
   for (;;) {
     label.lastIndex = 0;
     const match = label.exec(rest);
     if (match === null) {
-      return result + rest;
+      return { text: result + rest, lost };
     }
+    lost = true;
     result += rest.slice(0, match.index);
     const after = rest.slice(match.index + match[0].length);
     rest = after.slice(keyValueLength(after));

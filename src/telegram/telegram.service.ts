@@ -7,7 +7,10 @@ import { TransactionRunner } from '../data/transaction.runner';
 import { TelegramClient, TelegramError } from './telegram-client';
 import { TelegramCommands } from './telegram-commands';
 import { parseButtons, serializeButtons, isValidCallbackData } from './telegram-buttons';
-import { sanitizeTelegramText } from './bot-text';
+import { presentReviewedReply } from '../capture/reviewed-buttons';
+import { CONFIRM_BUTTON } from '../capture/draft-prompt';
+import { PromptEvidenceLoader } from '../capture/prompt-evidence';
+import { CaptureEvent } from '../capture/capture-event.entity';
 import { POLLING_CURSOR_ID, TelegramCursor } from './telegram-cursor.entity';
 import {
   isOlderThanHistoryWindow,
@@ -17,7 +20,7 @@ import {
 } from './telegram-history.store';
 import { TelegramInbox } from './telegram-inbox.entity';
 import { TelegramOutbox } from './telegram-outbox.entity';
-import { TelegramCallback, TelegramUpdate, telegramEventId } from './telegram-update';
+import { TelegramCallback, TelegramUpdate, telegramEventId, telegramUpdateIdOf } from './telegram-update';
 
 /** Espera minima entre sondeos cuando no llega nada (evita un bucle rapido). */
 const POLL_IDLE_MS = 1_000;
@@ -80,6 +83,13 @@ interface ConfirmedDelivery {
   userId: string;
   /** Texto exacto que salio al chat. */
   text: string;
+  /**
+   * Teclado **exacto** que salio al chat (JSON, o `null` si no habia teclado).
+   *
+   * Se guarda con la entrega: lo que se guarda en la base tiene que ser lo que se
+   * envio, para que un boton que no salio nunca se pueda pulsar.
+   */
+  markup: string | null;
   /** Id del mensaje creado en Telegram (unico dentro del chat). */
   messageId: number;
   /** Instante de la entrega, en milisegundos desde epoch. */
@@ -680,6 +690,9 @@ export class TelegramService implements OnModuleDestroy {
       chatId: row.chatId,
       text: row.text ?? '',
       receivedAt: row.receivedAt,
+      // La evidencia de que un prompt llego al chat: la entrega ya enviada, con su
+      // teclado final. Se comprueba **dentro** de la transaccion del registro.
+      promptShown: this.promptEvidence(row.chatId, row.userId, updateId),
       // El historial se carga **perezoso**: solo si el mensaje necesita contexto (una
       // pregunta de seguimiento). Solo viajan el rol y el texto, y solo lo anterior a
       // esta actualizacion.
@@ -861,6 +874,46 @@ export class TelegramService implements OnModuleDestroy {
   }
 
   /**
+   * La evidencia de que el prompt de un borrador llego al chat: su entrega quedo
+   * guardada como **enviada**, con el boton de confirmar en el teclado final, y es
+   * anterior al update que llega.
+   *
+   * La consulta va con el **gestor de la transaccion** del registro: no abre otra
+   * transaccion ni ve un estado a medias. No depende de marcas de tiempo ni del texto:
+   * mira el evento del prompt (por su PK, con su chat), su entrega y su teclado.
+   */
+  private promptEvidence(chatId: string, userId: string, updateId: number): PromptEvidenceLoader {
+    return async (manager, promptEventId) => {
+      const event = await manager.getRepository(CaptureEvent).findOneBy({
+        id: promptEventId,
+        chatId,
+        state: 'completed',
+      });
+      if (event === null) {
+        return false;
+      }
+      const promptUpdate = telegramUpdateIdOf(event.eventId);
+      if (promptUpdate === null || promptUpdate >= updateId) {
+        // El prompt no es de este transporte, o su entrega no es anterior.
+        return false;
+      }
+      const delivery = await manager.getRepository(TelegramOutbox).findOneBy({
+        updateId: promptUpdate,
+        chatId,
+        userId,
+        state: 'sent',
+      });
+      if (delivery === null) {
+        return false;
+      }
+      // El teclado final tiene que traer el boton de confirmar: si no lo trae, el
+      // usuario no vio el resumen con su boton.
+      const buttons = parseButtons(delivery.markup) ?? [];
+      return buttons.some((line) => line.some((button) => button.data === CONFIRM_BUTTON));
+    };
+  }
+
+  /**
    * Procesa una actualizacion aislando el fallo: si no se puede procesar, la
    * actualizacion se conserva y su chat espera un rato acotado antes de volver a
    * intentarlo. El ciclo sigue: se sigue sondeando, aceptando y entregando.
@@ -968,10 +1021,14 @@ export class TelegramService implements OnModuleDestroy {
           // de salida) no puede enviar identificadores tecnicos ni JSON crudo.
           // El texto que sale se calcula **una vez**: el que se envia es exactamente
           // el que se guarda en el historial.
-          const delivered = sanitizeTelegramText(row.text);
-          const buttons = parseButtons(row.markup) ?? [];
-          const messageId = await this.client.sendMessage(row.chatId, delivered, {
-            buttons,
+          // La **misma politica** que se uso antes de guardar la entrega: un boton que
+          // **aplica** algo (registrar la operacion, aplicar la correccion) solo sale
+          // con el texto que el usuario reviso, tal cual; y si el saneado quito
+          // contenido (un token o el texto entero), no sale y se pide la operacion
+          // otra vez. Es la ultima red, para lo que ya estaba guardado.
+          const presented = presentReviewedReply(row.text, parseButtons(row.markup) ?? []);
+          const messageId = await this.client.sendMessage(row.chatId, presented.text, {
+            buttons: presented.buttons,
             ...(this.abort?.signal ? { signal: this.abort.signal } : {}),
           });
           // Telegram ya confirmo: desde aqui el mensaje **no** se reenvia. Lo que
@@ -981,7 +1038,10 @@ export class TelegramService implements OnModuleDestroy {
             updateId: row.updateId,
             chatId: row.chatId,
             userId: row.userId,
-            text: delivered,
+            text: presented.text,
+            // El teclado que salio viaja con la entrega: lo que se guarde en la base
+            // sera exactamente lo que se envio.
+            markup: serializeButtons(presented.buttons),
             // El id del mensaje viaja con la entrega confirmada: si la escritura falla
             // y se reintenta, no se vuelve a enviar.
             messageId,
@@ -1061,8 +1121,15 @@ export class TelegramService implements OnModuleDestroy {
       await outbox.update(
         { id: entry.outboxId },
         // El id del mensaje se guarda **junto** al estado `sent` y al historial, en la
-        // misma transaccion: es la evidencia de que entrega es esa.
-        { state: 'sent', messageId: entry.messageId, lastError: null, nextAttemptAt: 0 },
+        // misma transaccion: es la evidencia de que entrega es esa. El teclado se
+        // guarda tal como salio: un boton que no salio no puede quedar persistido.
+        {
+          state: 'sent',
+          messageId: entry.messageId,
+          markup: entry.markup,
+          lastError: null,
+          nextAttemptAt: 0,
+        },
       );
       if (!isOlderThanHistoryWindow(entry.sentAt, Date.now())) {
         await this.history.recordBot(manager, {

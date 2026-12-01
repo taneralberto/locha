@@ -260,20 +260,24 @@ Migraciones: `InitialSchema1767225600000` (cuentas y movimientos),
 `ExpenseCorrection1792000000000` (corrección de gasto: columna `correctionTargetEventId` de
 `capture` y columna `metadata` de `capture_event`) y
 `TelegramButtons1793000000000` (botones inline: columna `markup` y `messageId` de
-`telegram_outbox` y columna `callback` de `telegram_inbox`).
+`telegram_outbox` y columna `callback` de `telegram_inbox`) y
+`CapturePromptPointer1794000000000` (puntero al prompt vigente del borrador: columna
+`promptEventId` de `capture`).
 
-Para actualizar una base ficticia A, B1, B2, B3, B4, B5, B6, B7, B8 o B9 completa: **detén el backend**,
+Para actualizar una base ficticia A, B1, B2, B3, B4, B5, B6, B7, B8, B9 o B10 completa: **detén el backend**,
 haz una copia de seguridad, actualiza/compila el código y ejecuta `npm run migration:run`
 antes de reiniciar. **No borres ni recrees la base**: B4 añade solo `goal` y `savings_entry`, la migración de deudas
 añade solo `debt` y `debt_payment`, la del borrador de deuda añade **una sola columna** y la
 del historial **una sola tabla**, sin cambiar filas, IDs, claves ni esquemas previos.
 La aplicación no aplica migraciones automáticamente.
 
-Las dos ultimas migraciones (B8 y B9) son **aditivas**: B8 añade dos columnas nullable
-(`capture.correctionTargetEventId` y `capture_event.metadata`) y B9 añade tres
-(`telegram_outbox.markup`, `telegram_outbox.messageId` y `telegram_inbox.callback`).
-El `down` de B8 cancela los borradores correctivos vivos y el de B9 descarta las pulsaciones
-pendientes: ninguno de los dos toca los movimientos ya registrados.
+Las tres ultimas migraciones (B8, B9 y B10) son **aditivas**: B8 añade dos columnas nullable
+(`capture.correctionTargetEventId` y `capture_event.metadata`), B9 añade tres
+(`telegram_outbox.markup`, `telegram_outbox.messageId` y `telegram_inbox.callback`) y B10
+añade **una sola columna** (`capture.promptEventId`, el puntero al prompt vigente del
+borrador). El `down` de B8 cancela los borradores correctivos vivos, el de B9 descarta las
+pulsaciones pendientes y el de B10 quita la columna del puntero: ninguno de los tres toca
+los movimientos ya registrados.
 
 ## CLI
 
@@ -1156,11 +1160,173 @@ estados terminales se borra.
   manda las cabeceras y luego se queda colgado, la lectura se aborta y no se queda esperando
   para siempre. Los fallos de red, de cancelación y de lectura se informan sin detalle.
 - No se registran secretos, mensajes del usuario ni respuestas del proveedor.
+- **`unclear` es para el tipo indeterminado o para varias operaciones**, no para un dato
+  que falte. El prompt del sistema (`src/interpreter/openrouter.interpreter.ts`) lo dice
+  explícitamente: si el mensaje describe **una sola** operación inequívoca, se conserva
+  su `kind` (`expense` o `income`) y el dato que falte va en `null`
+  («gasto 20 café» → `kind "expense"`, `amount "20.00"`, `currency null`,
+  `accountId null`). Un `null` **no** convierte la operación en `unclear`: es el backend
+  quien pide la moneda o la cuenta que faltan. Las reglas de deudas no cambian.
 
 ## Bot de Telegram (unidad 3)
 
 `src/telegram/` contiene el bot. El transporte es la **API oficial de Telegram por HTTPS**
 (`getUpdates` y `sendMessage`), con el token solo en la URL y **nunca en un log**.
+
+### Confirmar y descartar con botones
+
+El resumen de una operación pendiente (gasto, ingreso, deuda nueva o pago de deuda) trae
+los botones `Confirmar` y `Cancelar`. Si todavía faltan datos, el prompt solo trae
+`Cancelar`: no hay nada que confirmar.
+
+- `Confirmar` registra **exactamente** lo que el resumen mostraba: se revalida el
+  borrador con las mismas reglas que el `/confirm` de texto (`validateDraft` y
+  `validateDebtDraft`, con el pendiente congelado del pago y la autorización del pago
+  total) y se llama al dominio (`FinancialService.register`, `DebtService.create` o
+  `DebtService.settle`) con el gestor de la misma transacción en la que se cierra el
+  borrador y el evento.
+- `Cancelar` descarta el borrador sin registrar nada.
+
+`/confirm` y `/cancel` de texto siguen funcionando como alternativa: no son más
+restrictivos ni más permisivos que antes. El botón no sintetiza un comando de texto: el
+borrador que se registra es **el del prompt pulsado**, nunca otro.
+
+Cada prompt es una **versión**: el borrador apunta al prompt vigente con la columna
+`capture.promptEventId` (la PK interna de `capture_event`), y una pulsación solo vale si
+su prompt es exactamente ese y es de la fase esperada. Por eso, si el usuario cambia el
+importe y el bot emite un prompt nuevo, los botones del mensaje anterior quedan
+**inertes**: no confirman ni descartan nada, aunque sea el mismo borrador.
+
+Los metadatos de cada prompt (la fase) van **con la respuesta del evento**, en la misma
+transacción (`capture_event.metadata`), para que el teclado se pueda reproducir tal cual
+estaba. Un metadato ilegible o de otra fase se trata como si no hubiera: no se renderiza
+ningún botón y no se modifica nada.
+
+Cada transición es **una transacción**: si algo falla, se revierte entera (no queda ni el
+movimiento ni el borrador movido). Un fallo de **infraestructura** no se convierte en
+respuesta: se propaga, el evento queda abierto y el transporte **reintenta la pulsación
+pendiente sin confirmarla**, de modo que el mismo evento la completa cuando la base
+vuelva a responder y se escriba una sola vez. Un **rechazo de dominio** sí es una
+respuesta terminal: se guarda en el evento, el mismo evento la reproduce y no se
+reintenta.
+
+Un **rechazo** (por ejemplo, un pago de deuda cuyo pendiente cambió) no deja el borrador
+como estaba: en la misma transacción de la respuesta terminal se relee la **versión
+exacta** del prompt pulsado y, si sigue vigente, ese borrador pasa a la fase de "faltan
+datos" con el evento del rechazo como prompt nuevo. El botón del resumen anterior queda
+**inerte** (no vuelve a confirmar ni a aplicar), el `/confirm` de texto responde que no
+hay resumen vigente y, en las deudas, la autorización de pago total queda **revocada**. El
+rechazo de un botón de **descartar** no toca el borrador: cancelar no degrada nada.
+
+### Elegir la moneda y la cuenta con botones
+
+Cuando a un gasto o un ingreso le falta la **moneda** o la **cuenta**, el prompt ofrece
+botones para elegirla: primero la moneda (si falta o no está soportada) y después la
+cuenta. El texto sigue siendo una alternativa: se puede escribir el código de la moneda
+o el nombre de la cuenta.
+
+- La lista se guarda **con el prompt** (`capture_event.metadata`): es la foto de ese
+  prompt, no una consulta del momento. Los botones son `cap:moneda:<n>` y
+  `cap:cuenta:<n>`, y el índice es la posición en esa lista.
+- Solo se ofrecen **cuentas activas de la moneda exacta**: una cuenta de otra moneda no
+  puede llegar a un registro, así que no se ofrece ni se lista. La moneda que escribió
+  la persona **no se convierte ni se propone cambiar** para forzar una cuenta.
+- Al elegir, el borrador se **relee y se revalida en la misma transacción**: se
+  conservan el importe, la fecha y la descripción. Si queda completo, sale el
+  **resumen nuevo** con su botón `Confirmar`; si no, salen las opciones que falten.
+  **Elegir nunca registra nada**: solo el `Confirmar` lo hace.
+- Si la cuenta ofrecida ya no sirve (se desactivó o cambió de moneda), se vuelven a
+  ofrecer las alternativas **actuales**; si no queda ninguna, se dice con honestidad y
+  solo queda `Cancelar`.
+- Un botón de otro prompt, de otra fase o con un índice que no existe **no muta nada**:
+  el borrador sigue vivo y el mismo evento reproduce su respuesta.
+
+Cuando lo que falta no es la moneda ni la cuenta (el importe, la fecha), o cuando el
+mensaje no se entendió o se rechazó, **no se ofrece ningún botón accionable**: un
+botón que no lleva a ninguna parte no se muestra, y el borrador no resucita.
+
+#### Límites concretos del selector
+
+- **Como mucho 20 cuentas** se ofrecen por prompt, y en el orden de siempre (por
+  nombre). El corte se aplica **antes de guardar** la lista del prompt: lo que se
+  guarda es lo que se ofrece. `Cancelar` sigue ahí.
+- **Un nombre que se mutilaría al salir no se ofrece**: si el saneado le quitaría una
+  parte (una clave o un identificador dentro), el usuario vería *otra* cuenta y no
+  podría confirmar ese resumen. La cuenta **no se renombra ni se desactiva**: sigue
+  existiendo y el backend sigue validando el mismo nombre; lo único que cambia es que
+  no sale en el selector, así que se registra por la vía de la CLI que se indica más
+  abajo. Un nombre que solo lleva espacios o puntuación raros («Caja : chica») se
+  ofrece **tal cual**.
+- **Ni la lista cortada ni los nombres ocultos se repiten en el texto**: una lista
+  parcial podría parecer la lista entera, y un nombre suprimido no debe salir escrito.
+- **La cuenta que no aparece se registra desde la CLI.** Escribir su nombre no la
+  resuelve: el catálogo de cuentas que ve el modelo está acotado (1 500 caracteres) y
+  un nombre suprimido no llegaría nunca a un resumen confirmable. Por eso, cuando la
+  lista se corta o hay nombres ocultos, el bot avisa y da la vía real:
+  `npm run account:list` (para ver las cuentas y sus IDs) y `npm run movement:add`
+  (para registrar el movimiento). El botón `Cancelar` sigue ahí.
+- Si **no queda ninguna** cuenta que se pueda ofrecer, el teclado se queda **solo con
+  `Cancelar`**: no hay ningún botón de cuenta que llevar a ninguna parte. El texto lo
+  dice con honestidad (no hay cuentas activas de esa moneda, o sus nombres no se pueden
+  mostrar con seguridad) y dice la misma vía de la CLI.
+- El texto alternativo general («elige la cuenta con un botón o escribe su nombre») se
+  conserva cuando la lista está entera y es mostrable; en las condiciones anteriores se
+  sustituye por la vía de la CLI.
+
+### El botón solo sale con el resumen que el usuario revisó
+
+Un botón que **aplica** algo —registrar la operación o aplicar la corrección— solo puede
+salir con el texto que el usuario revisó. Y el texto que sale es **ese mismo texto**, sin
+normalizarlo: quitar un espacio antes de los dos puntos puede cambiar el nombre de una
+cuenta («Caja : chica» es **otra** cuenta que «Caja: chica»), así que un resumen con botón
+de confirmar sale tal cual se compuso, con la sangría que tenía.
+
+Si el saneado quitó contenido (un token, el valor de una clave, una línea entera) o
+sustituyó el texto por un aviso, el resumen no llegó a verse como es: el botón de aplicar
+**no sale**, se pide escribir la operación otra vez y se conserva el de descartar.
+
+Importa **qué** se quitó: normalizar espacios (la sangría del resumen) no es quitar
+contenido —el resumen sigue siendo el mismo—, pero quitar el valor de una clave sí lo
+es: una cuenta llamada «Caja clave:privada» puede quedarse en «Caja», que es **otra**
+cuenta.
+
+El control es explícito, no una heurística: `sanitizeTelegramTextDetailed` dice si se quitó
+contenido (`lostContent`), y esa es la única señal que decide. El camino también es
+explícito: un teclado **con** botón que aplica (`cap:confirm`, `corr:aplicar`) conserva el
+texto original; un teclado **sin** botón que aplica (una consulta, un aviso) conserva la
+presentación de siempre.
+
+La **misma** política (`presentReviewedReply`) se aplica en **dos** puntos:
+
+1. **Antes de guardar el teclado** de la entrega (`TelegramCommands.answerDelivery` y
+   `answerCallback`): lo que se persiste ya no lleva un botón que el usuario no vio.
+2. **En el punto final de envío** (`TelegramService.deliverPending`): es la última red
+   para lo que ya estaba guardado.
+
+Lo que sale al chat es lo que se guarda: la entrega recuerda el teclado **exacto** que
+envió y `persistDelivery` lo escribe en la bandeja de salida (también en el reintento).
+Un botón que no salió nunca queda persistido, así que nunca se puede pulsar.
+
+### El `/confirm` de texto también necesita el resumen
+
+Un `/confirm` escrito **no** es un atajo: si el borrador tiene un prompt (los anteriores
+al puntero no lo tienen), el backend comprueba que ese prompt **llegó al chat** antes de
+registrar nada.
+
+La comprobación la hace el transporte, que es quien sabe qué es una entrega: busca el
+evento del prompt (por su PK, con su chat), comprueba que su entrega quedó guardada como
+**enviada**, con el botón de confirmar en el teclado final, del mismo chat y del mismo
+usuario, y anterior al mensaje que llega. La consulta va **dentro de la transacción** del
+registro (recibe el gestor: no abre otra transacción ni ve un estado a medias), y no
+depende de marcas de tiempo ni de texto.
+
+Si no hay evidencia, **no se toca el borrador** y se responde con honestidad: el resumen
+no se ha visto, así que no se registra nada; se puede esperar a verlo y confirmar otra
+vez, o escribir la operación de nuevo. Por eso un `/confirm` que llega en el mismo lote
+que el resumen **no** aplica nada: el resumen aún no se había entregado.
+
+Los llamadores que no son Telegram (la CLI, las pruebas) y los borradores anteriores al
+puntero de prompt siguen confirmando como antes.
 
 ### Corrección de un gasto con botones
 

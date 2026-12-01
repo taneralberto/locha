@@ -204,6 +204,32 @@ export const CORRECTION_CANCELLED_REPLY = 'Correccion descartada. No se cambio n
 export const CORRECTION_UNAVAILABLE_REPLY = 'Ese boton ya no esta disponible. No se cambio nada.';
 
 /**
+ * El boton de un prompt de borrador ya no vale: su prompt no es el vigente o el
+ * borrador ya no esta vivo. No se registro nada.
+ */
+export const DRAFT_UNAVAILABLE_REPLY =
+  'Ese boton ya no esta disponible. No se registro nada.';
+
+/**
+ * El resumen de la operacion **no llego al chat** (la red lo sustituyo por un
+ * aviso): no hay nada que confirmar, asi que se pide escribir la operacion otra vez.
+ * Los botones de descartar se conservan.
+ */
+export const SUMMARY_NOT_SHOWN_REPLY =
+  'No se pudo mostrar el resumen de la operacion tal cual: no se registro nada. Escribe la operacion de nuevo para preparar el resumen otra vez.';
+
+/**
+ * El prompt del borrador **no se ha visto** (no se entrego, o se entrego sin su
+ * boton de confirmar): no hay nada revisado que confirmar, asi que no se registra
+ * nada. El borrador sigue vivo: se puede confirmar otra vez o escribir la operacion
+ * de nuevo.
+ */
+export const NO_SUMMARY_SEEN_REPLY = [
+  'No se ha visto el resumen de la operacion, asi que no se registro nada.',
+  'Espera a ver el resumen y confirma otra vez, o escribe la operacion de nuevo.',
+].join('\n');
+
+/**
  * Un `/confirm` sobre un borrador correctivo no aplica nada: la correccion se
  * aplica con su boton, en el resumen que el usuario ya vio.
  */
@@ -255,6 +281,138 @@ export function correctionProblemReply(problem: string): string {
   return [
     `No se entiende ese valor: ${problem}.`,
     'Escribe el importe y la moneda (por ejemplo: 2$ por USDT).',
+  ].join('\n');
+}
+
+/**
+ * Los datos que faltan y **la opcion que se puede elegir** (la moneda o la cuenta).
+ *
+ * Los botones son la via principal, pero el texto **tambien** vale: se puede escribir
+ * la moneda o el nombre de la cuenta. Las cuentas que se listan son **solo las
+ * compatibles** (las activas de esa moneda exacta): una cuenta de otra moneda no
+ * puede llegar a un registro, asi que no se ofrece ni se lista.
+ *
+ * `notes` son los avisos honestos de lo que la lista **no** muestra (porque esta
+ * cortada o porque hay nombres que no se pueden mostrar). Cuando la lista no esta
+ * entera, no se repite en el texto: una lista parcial podria parecer la lista
+ * entera.
+ *
+ * `instruction` es lo que la persona puede hacer. Por defecto es elegir con un boton
+ * o escribirlo; cuando la lista esta cortada o hay nombres ocultos se pasa la via de
+ * la CLI, porque **escribir el nombre no resuelve** una cuenta que no esta en el
+ * listado (el modelo puede no conocerla) ni una cuyo nombre no se puede mostrar.
+ *
+ * El texto es honesto: dice que falta y como se resuelve, y no promete un boton que no
+ * existe.
+ */
+export function draftChoiceReply(
+  problems: DraftProblem[],
+  kind: 'currency' | 'account',
+  accounts: AccountOption[] = [],
+  notes: string[] = [],
+  instruction?: string,
+): string {
+  const body = [
+    'Faltan datos para registrar la operacion:',
+    ...problems.map((problem) => `  - ${problem.message}`),
+  ];
+  if (kind === 'account' && accounts.length > 0) {
+    body.push(
+      `  cuentas: ${accounts.map((account) => `${account.name} (${account.currency})`).join(', ')}`,
+    );
+  }
+  for (const note of notes) {
+    body.push('', note);
+  }
+  body.push('');
+  body.push(
+    instruction ??
+      (kind === 'currency'
+        ? 'Elige la moneda con un boton o escribe el codigo (por ejemplo: USD).'
+        : 'Elige la cuenta con un boton o escribe su nombre.'),
+  );
+  body.push('No se registro nada.');
+  return body.join('\n');
+}
+
+/**
+ * La cuenta que se ofrecio ya no sirve (se desactivo o cambio de moneda): se dice con
+ * honestidad y se ofrecen las alternativas que hay ahora.
+ */
+export const ACCOUNT_UNAVAILABLE_NOTE = 'La cuenta que elegiste ya no esta disponible.';
+
+/**
+ * La lista de cuentas esta **cortada** (hay mas de las que caben): se avisa, y la via
+ * real es la CLI. No se promete que escribir el nombre resuelva una cuenta que no
+ * esta en el listado: el modelo puede no conocerla.
+ */
+export const ACCOUNT_LIST_TRUNCATED_NOTE =
+  'Hay mas cuentas de las que se ofrecen aqui: la tuya puede no estar entre los botones.';
+
+/**
+ * Hay cuentas cuyo nombre **no se puede mostrar** con seguridad: no se ofrecen ni se
+ * listan, y su nombre no podria llegar a un resumen confirmable. La via real es la CLI.
+ */
+export const ACCOUNT_HIDDEN_NOTE =
+  'Hay cuentas que no se pueden mostrar con seguridad: su nombre se suprimiria al salir.';
+
+/**
+ * La via real cuando la cuenta no se puede elegir con un boton: la CLI.
+ *
+ * `npm run account:list` lista las cuentas con sus IDs y `npm run movement:add`
+ * registra el movimiento. Es la unica via que no depende de que el bot sepa el
+ * nombre de la cuenta.
+ */
+export const ACCOUNT_CLI_INSTRUCTION =
+  'Registra el movimiento desde la CLI: npm run account:list (para ver las cuentas y sus IDs) y npm run movement:add.';
+
+/**
+ * La misma via, pero con botones a la vista: la cuenta que no sale entre ellos (la
+ * que se corto o la que no se puede mostrar) se registra desde la CLI.
+ */
+export const ACCOUNT_CLI_WITH_BUTTONS_INSTRUCTION =
+  'Registra el movimiento desde la CLI si tu cuenta no esta entre los botones: npm run account:list (para ver las cuentas y sus IDs) y npm run movement:add.';
+
+/**
+ * No hay ninguna cuenta activa de la moneda del borrador.
+ *
+ * La moneda del usuario **no se cambia** para forzar una cuenta: se dice con
+ * honestidad lo que falta y se deja escribir la operacion otra vez. No hay ningun
+ * boton: un boton que no lleva a ninguna parte no se muestra.
+ */
+export function noCompatibleAccountReply(
+  problems: DraftProblem[],
+  currency: string | null,
+): string {
+  const where = currency === null ? 'la moneda indicada' : currency;
+  return [
+    'Faltan datos para registrar la operacion:',
+    ...problems.map((problem) => `  - ${problem.message}`),
+    '',
+    `No hay ninguna cuenta activa en ${where}.`,
+    `Escribe la operacion otra vez con una cuenta de ${where}, o crea una cuenta activa en ${where} desde la CLI.`,
+    'No se registro nada.',
+  ].join('\n');
+}
+
+/**
+ * Hay cuentas activas de la moneda, pero **ningun nombre se puede mostrar** con
+ * seguridad (se suprimiria parte al salir). No se ofrece ningun boton: se dice con
+ * honestidad y se dice por donde se registra de verdad (la CLI), porque un nombre
+ * asi no llegaria nunca a un resumen confirmable.
+ */
+export function unshowableAccountReply(
+  problems: DraftProblem[],
+  currency: string | null,
+): string {
+  const where = currency === null ? 'la moneda indicada' : currency;
+  return [
+    'Faltan datos para registrar la operacion:',
+    ...problems.map((problem) => `  - ${problem.message}`),
+    '',
+    `Hay cuentas activas en ${where}, pero su nombre no se puede mostrar con seguridad (se suprimiria parte).`,
+    ACCOUNT_CLI_INSTRUCTION,
+    'No se registro nada.',
   ].join('\n');
 }
 

@@ -16,6 +16,7 @@ import { Movement } from '../src/financial/movement.entity';
 import { GoalService } from '../src/savings/goal.service';
 import { SavingsService } from '../src/savings/savings.service';
 import { TelegramCommands } from '../src/telegram/telegram-commands';
+import { sanitizeTelegramTextDetailed } from '../src/telegram/bot-text';
 import { TelegramOutbox } from '../src/telegram/telegram-outbox.entity';
 import { TelegramService } from '../src/telegram/telegram.service';
 import { FakeInterpreter } from './helpers/fake-interpreter';
@@ -564,6 +565,34 @@ describe('Presentacion del bot sin identificadores tecnicos', () => {
 
     expect(preview).toContain('Caja {id: local}');
     expect(preview).not.toMatch(UUID);
+  });
+
+  it('el saneado dice si quito contenido: la sangria no, un token si', () => {
+    // Normalizar espacios no es quitar contenido: el resumen sigue siendo el mismo.
+    const resumen = ['Entendi esta operacion:', '  - cuenta: Caja clave:privada (VES)'].join('\n');
+    const sinClave = sanitizeTelegramTextDetailed(resumen);
+    expect(sinClave.changed).toBe(true);
+    expect(sinClave.lostContent).toBe(true);
+    // La cuenta que se ensena ya no es la que se registro: "Caja" en vez de
+    // "Caja clave:privada".
+    expect(sinClave.text).toContain('cuenta: Caja (VES)');
+
+    const normal = sanitizeTelegramTextDetailed(
+      ['Entendi esta operacion:', '  - cuenta: Caja (VES)'].join('\n'),
+    );
+    expect(normal.changed).toBe(true);
+    expect(normal.lostContent).toBe(false);
+
+    // Un token tecnico: tambien es contenido perdido.
+    expect(sanitizeTelegramTextDetailed('Movimiento: ' + technicalIds[0]).lostContent).toBe(true);
+    // Y el texto entero sustituido por el aviso tambien.
+    expect(sanitizeTelegramTextDetailed('{"id":"nota"}').lostContent).toBe(true);
+
+    // Normalizar espacios no cambia el texto de dentro: una cuenta con dos espacios
+    // sigue siendo esa cuenta.
+    const conEspacios = sanitizeTelegramTextDetailed('  - cuenta: Caja  chica (VES)');
+    expect(conEspacios.lostContent).toBe(false);
+    expect(conEspacios.text).toContain('Caja  chica (VES)');
   });
 
   it('una respuesta que solo es un identificador no se envia vacia', async () => {

@@ -73,6 +73,19 @@ export class Capture {
   @Column({ type: 'varchar', nullable: true })
   correctionTargetEventId!: string | null;
 
+  /**
+   * Evento del **ultimo prompt** del borrador: la version vigente de sus botones.
+   *
+   * Es la **PK interna** de `capture_event` (no la del transporte). Un boton pulsado
+   * solo vale si su prompt es exactamente este: un boton de una version anterior no
+   * actsua sobre el borrador actual, aunque sea el mismo borrador.
+   *
+   * En los borradores correctivos queda en `null`: su version la lleva el
+   * `sourceKey`.
+   */
+  @Column({ type: 'varchar', nullable: true })
+  promptEventId!: string | null;
+
   /** Texto original del mensaje: solo se conserva mientras el borrador esta vivo. */
   @Column({ type: 'text', nullable: true })
   sourceText!: string | null;

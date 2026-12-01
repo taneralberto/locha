@@ -166,6 +166,30 @@ describe('OpenRouterInterpreter', () => {
     expect(system).toContain('Crear una deuda NO es un gasto ni un ingreso');
   });
 
+  it('el prompt conserva el tipo de una operacion unica aunque falte un dato', async () => {
+    fetchMock.mockResolvedValue(providerResponse(VALID_OPERATION));
+    const interpreter = new OpenRouterInterpreter(config());
+
+    await interpreter.interpret(REQUEST);
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    void url;
+    const body = JSON.parse(String(init.body)) as { messages: { role: string; content: string }[] };
+    const system = body.messages[0]?.content ?? '';
+    // "unclear" es solo para el tipo indeterminado o para varias operaciones: un campo
+    // en null no tira la operacion.
+    expect(system).toContain('kind "unclear" SOLO si no se puede determinar el TIPO');
+    expect(system).toContain('Un campo en null NO convierte la operacion en "unclear"');
+    expect(system).toContain(
+      '"gasto 20 café" -> kind "expense", amount "20.00", currency null, accountId null',
+    );
+    expect(system).toContain('"cobré 50" -> kind "income", amount "50.00", currency null, accountId null');
+    // Y las reglas de deudas no se tocan.
+    expect(system).toContain('Reglas de deudas');
+    expect(system).toContain('kind "debt_create"');
+    expect(system).toContain('kind "debt_settle"');
+  });
+
   it('recibe el flag de detalle de la consulta y exige que venga en el objeto de deuda', async () => {
     fetchMock.mockResolvedValue(
       providerResponse({

@@ -667,16 +667,19 @@ describe('TelegramService', () => {
         expect(interpreter.requests).toHaveLength(1);
         expect(client.sent).toHaveLength(1);
 
-        // Al recuperarse, lo pendiente se procesa en orden: la correccion primero.
+        // Al recuperarse, lo pendiente se procesa en orden: primero la correccion
+        // (que deja un borrador de 5 dolares) y despues el /confirm. Ese /confirm
+        // venia en el mismo lote que el resumen: no lo vio, asi que no aplica nada.
         failures = 0;
-        const movements = database.dataSource.getRepository(Movement);
-        const deadline = Date.now() + 20_000;
-        let registered = await movements.find();
-        while (registered.length === 0 && Date.now() < deadline) {
-          await new Promise((resolve) => setTimeout(resolve, 100));
-          registered = await movements.find();
-        }
+        await waitUntil(() => client.sent.length >= 3, 20_000);
+        expect(client.sent[2]?.text).toContain('No se ha visto el resumen');
+        expect(await database.dataSource.getRepository(Movement).count()).toBe(0);
 
+        // Un /confirm nuevo, ya entregado el resumen, si aplica: el borrador de 5
+        // dolares (no el viejo de 2).
+        client.enqueue(messageUpdate(12, { text: '/confirm' }));
+        await waitUntil(() => client.sent.length >= 4, 20_000);
+        const registered = await database.dataSource.getRepository(Movement).find();
         expect(registered).toHaveLength(1);
         expect(registered[0]?.amountMinor).toBe(500n);
       } finally {
@@ -1219,7 +1222,14 @@ describe('TelegramService', () => {
 
     await waitUntil(() => client.sent.length === 2, 20_000);
     expect(client.sent[0]?.text).toContain('2.00 USD');
-    expect(client.sent[1]?.text).toContain('Registrado');
+    // El /confirm venia en el mismo lote que el resumen: no lo vio, asi que no aplica.
+    expect(client.sent[1]?.text).toContain('No se ha visto el resumen');
+    expect(await database.dataSource.getRepository(Movement).count()).toBe(0);
+
+    // Un /confirm nuevo, ya entregado el resumen, aplica una sola vez.
+    client.enqueue(messageUpdate(72, { text: '/confirm' }));
+    await waitUntil(() => client.sent.length === 3, 20_000);
+    expect(client.sent[2]?.text).toContain('Registrado');
     expect(await database.dataSource.getRepository(Movement).count()).toBe(1);
   });
 });

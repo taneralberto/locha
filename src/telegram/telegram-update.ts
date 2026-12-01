@@ -109,6 +109,20 @@ export function telegramEventId(updateId: number): string {
 }
 
 /**
+ * El `update_id` de un evento de Telegram, o `null` si el identificador no es de
+ * Telegram. Es el inverso de `telegramEventId`: sirve para saber de que actualizacion
+ * salio una entrega, sin depender de marcas de tiempo ni de texto.
+ */
+export function telegramUpdateIdOf(eventId: string): number | null {
+  const match = /^telegram:(\d{1,19})$/.exec(eventId);
+  if (match === null) {
+    return null;
+  }
+  const updateId = Number(match[1]);
+  return Number.isSafeInteger(updateId) ? updateId : null;
+}
+
+/**
  * Traduce una actualizacion cruda de Telegram. Devuelve `null` si la actualizacion no
  * tiene forma reconocible: en ese caso se ignora con seguridad, sin guardar nada.
  */

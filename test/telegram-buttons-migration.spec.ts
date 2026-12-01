@@ -14,6 +14,8 @@ const indiceB9 = migrations.findIndex(
   (migration) => new (migration as new () => { name: string })().name === new TelegramButtons1793000000000().name,
 );
 const hastaB8 = migrations.slice(0, indiceB9);
+/** El prefijo B9: todo hasta la migracion de los botones, ella incluida. */
+const hastaB9 = migrations.slice(0, indiceB9 + 1);
 
 /**
  * Unidad 1 (botones inline de Telegram): el teclado de la entrega, su id de mensaje y
@@ -174,8 +176,8 @@ describe('Migracion de los botones inline de Telegram', () => {
   });
 
   it('el down descarta las pulsaciones pendientes y quita las columnas', async () => {
-    // El down arranca en B9: es la ultima migracion.
-    const db = await createTempDatabase();
+    // El down historic es el de B9: la base se abre en ese prefijo, no en el ultimo.
+    const db = await createTempDatabase(hastaB9);
     try {
       await db.dataSource.query(
         `INSERT INTO telegram_outbox (id, updateId, chatId, userId, text, markup, messageId, state, attempts, nextAttemptAt, lastError, createdAt, updatedAt)

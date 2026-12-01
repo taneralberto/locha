@@ -30,6 +30,9 @@ export type CorrectionAction =
   | { type: 'apply' }
   | { type: 'cancel' };
 
+/** El boton que **aplica** la correccion del resumen. */
+export const APPLY_BUTTON = 'corr:aplicar';
+
 /**
  * Los metadatos de un evento de captura: que se puede hacer con el y desde donde.
  *
@@ -58,7 +61,7 @@ export function correctionActionOf(data: string): CorrectionAction | null {
       return { type: 'start' };
     case 'corr:importe':
       return { type: 'amount' };
-    case 'corr:aplicar':
+    case APPLY_BUTTON:
       return { type: 'apply' };
     case 'corr:cancelar':
       return { type: 'cancel' };
@@ -93,7 +96,7 @@ export function correctionButtons(metadata: CorrectionMetadata | null): Telegram
     case 'review':
       return [
         [
-          { text: 'Aplicar correccion', data: 'corr:aplicar' },
+          { text: 'Aplicar correccion', data: APPLY_BUTTON },
           { text: 'Cancelar', data: 'corr:cancelar' },
         ],
         [{ text: 'Cambiar importe', data: 'corr:importe' }],

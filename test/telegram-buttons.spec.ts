@@ -1,5 +1,6 @@
 import { CaptureService } from '../src/capture/capture.service';
 import { InferenceBudgetService } from '../src/capture/inference-budget.service';
+import { withoutUnreviewedApply } from '../src/capture/reviewed-buttons';
 import { TelegramSettings } from '../src/config/configuration';
 import { TransactionRunner } from '../src/data/transaction.runner';
 import { DebtService } from '../src/debts/debt.service';
@@ -470,5 +471,35 @@ describe('Telegram: botones inline y pulsaciones', () => {
     } finally {
       await database.dataSource.query('DROP TRIGGER IF EXISTS injected');
     }
+  });
+});
+
+describe('Los botones que aplican algo que el usuario no ha visto', () => {
+  it('el boton de confirmar y el de aplicar la correccion se quitan; descartar se queda', () => {
+    const prompt: TelegramButtonRows = [
+      [
+        { text: 'Confirmar', data: 'cap:confirm' },
+        { text: 'Cancelar', data: 'cap:cancel' },
+      ],
+    ];
+    // Con el texto revisado, el teclado sale tal cual.
+    expect(withoutUnreviewedApply(prompt, false)).toEqual(prompt);
+    // Sin el, el boton que aplica se va y el de descartar se queda.
+    expect(withoutUnreviewedApply(prompt, true)).toEqual([
+      [{ text: 'Cancelar', data: 'cap:cancel' }],
+    ]);
+
+    const revision: TelegramButtonRows = [
+      [
+        { text: 'Aplicar correccion', data: 'corr:aplicar' },
+        { text: 'Cancelar', data: 'corr:cancelar' },
+      ],
+      [{ text: 'Cambiar importe', data: 'corr:importe' }],
+    ];
+    expect(withoutUnreviewedApply(revision, false)).toEqual(revision);
+    expect(withoutUnreviewedApply(revision, true)).toEqual([
+      [{ text: 'Cancelar', data: 'corr:cancelar' }],
+      [{ text: 'Cambiar importe', data: 'corr:importe' }],
+    ]);
   });
 });

@@ -21,6 +21,9 @@ import { Movement } from '../financial/movement.entity';
 import { MovementRevision } from '../financial/movement-revision.entity';
 import { sanitizeTelegramText } from './bot-text';
 import { correctionActionOf } from '../capture/correction';
+import { draftActionOf } from '../capture/draft-prompt';
+import { presentReviewedReply } from '../capture/reviewed-buttons';
+import { PromptEvidenceLoader } from '../capture/prompt-evidence';
 import { telegramEventId } from './telegram-update';
 import { TelegramButtonRows } from './telegram-buttons';
 
@@ -59,6 +62,7 @@ const HELP_TEXT = [
   '  /usage           Consumo reservado de inferencia del dia',
   '  /confirm         Registra la operacion que te mostre',
   '  /cancel          Descarta la operacion pendiente',
+  '  En el resumen de una operacion, sus botones Confirmar y Cancelar tambien valen.',
   '  Para corregir un gasto ya registrado, pulsa "Corregir este gasto"',
   '  en su aviso: te pido el importe y te muestro el antes y el despues.',
   '',
@@ -77,6 +81,11 @@ export interface CommandRequest {
    * mensaje necesita contexto: los comandos deterministas no la tocan.
    */
   history?: HistoryLoader | null;
+  /**
+   * La evidencia de que el prompt de un borrador llego al chat. La define el
+   * transporte (Telegram): sin ella el `/confirm` no comprueba nada.
+   */
+  promptShown?: PromptEvidenceLoader | null;
 }
 
 /** La respuesta a entregar: su texto y, si los hay, sus botones inline. */
@@ -152,26 +161,58 @@ export class TelegramCommands {
   /**
    * La entrega de una respuesta: su texto y sus botones inline.
    *
-   * Por defecto **delega en `answer`**: el texto es exactamente el de siempre y la
-   * respuesta no lleva botones. Los botones salen de los **metadatos del evento** (lo
-   * que la captura ofrecio con el), no del texto: al chat no le viajan identificadores.
+   * Los botones salen de los **metadatos del evento** (lo que la captura ofrecio con
+   * el), no del texto: al chat no le viajan identificadores.
+   *
+   * Un boton que **aplica** algo (registrar la operacion, aplicar la correccion) solo
+   * sale con el texto que el usuario reviso: el texto sale **tal cual** (sin
+   * normalizarlo) y, si el saneado quito contenido o sustituyo el texto entero, no
+   * sale el boton: se pide la operacion otra vez y se conserva el de descartar. Los
+   * botones de descartar se conservan siempre.
+   *
+   * La politica es **una misma** con la del envio final: lo que sale al chat es lo que
+   * queda guardado.
    */
   async answerDelivery(request: CommandRequest): Promise<DeliveryAnswer> {
-    const text = await this.answer(request);
+    const original = await this.reply(request);
     const buttons = await this.capture.deliveryButtons(request.eventId, request.chatId);
-    return { text, buttons };
+    return presentReviewedReply(original, buttons);
   }
 
   /**
    * La respuesta a una pulsacion de boton.
    *
    * La pulsacion ya viene **verificada** por el transporte (es un boton exacto de una
-   * entrega enviada a ese chat y ese usuario). Aqui se traduce a la accion de la
-   * correccion y se la lleva a la captura, que es quien sabe que hacer con ella.
+   * entrega enviada a ese chat y ese usuario). Aqui se traduce a la accion del prompt
+   * (confirmar o descartar un borrador, o un paso de la correccion) y se la lleva a la
+   * captura, que es quien sabe que hacer con ella.
    *
    * Nada de lo que llega por texto llega aqui: solo el boton.
    */
   async answerCallback(request: CallbackRequest): Promise<CallbackAnswer> {
+    const draft = draftActionOf(request.data);
+    if (draft !== null) {
+      const result = await this.capture.applyDraftAction({
+        originEventId: telegramEventId(request.deliveryUpdateId),
+        eventId: telegramEventId(request.updateId),
+        chatId: request.chatId,
+        userId: request.userId,
+        action: draft,
+      });
+      // La respuesta del boton lleva el mismo aviso de reservas que el de texto, y la
+      // misma politica: lo que sale al chat es lo que se guarda.
+      const presented =
+        result.reply === null ? null : presentReviewedReply(result.reply, result.buttons);
+      const text =
+        presented === null
+          ? undefined
+          : await this.withSavingsWarnings(presented.text, result.movementId ?? null);
+      return {
+        text,
+        buttons: presented?.buttons ?? result.buttons,
+        notice: result.notice ?? undefined,
+      };
+    }
     const action = correctionActionOf(request.data);
     if (action === null) {
       return { notice: 'Ese boton ya no esta disponible.' };
@@ -183,7 +224,15 @@ export class TelegramCommands {
       userId: request.userId,
       action,
     });
-    return { text: result.reply ?? undefined, buttons: result.buttons, notice: result.notice ?? undefined };
+    // El resumen de la correccion sale tal cual se reviso: el boton de aplicar solo
+    // sale con el texto que el usuario vio.
+    const presented =
+      result.reply === null ? null : presentReviewedReply(result.reply, result.buttons);
+    return {
+      text: presented?.text,
+      buttons: presented?.buttons ?? result.buttons,
+      notice: result.notice ?? undefined,
+    };
   }
 
   private async reply(request: CommandRequest): Promise<string> {
@@ -237,10 +286,19 @@ export class TelegramCommands {
       // La ventana del chat viaja como carga perezosa: la captura la pide solo si el
       // mensaje necesita contexto.
       history: request.history ?? null,
+      // La evidencia de que el prompt llego al chat: solo la define el transporte.
+      promptShown: request.promptShown ?? null,
     });
-    const reply = outcome.reply;
-    // Diagnostico actual de entrega; el resultado durable de captura no se modifica.
-    if (outcome.movementId) {
+    return this.withSavingsWarnings(outcome.reply, outcome.movementId);
+  }
+
+  /**
+   * La respuesta de una operacion registrada, con el aviso de las reservas: es un
+   * **diagnostico actual** de entrega, el resultado durable de la captura no se
+   * modifica.
+   */
+  private async withSavingsWarnings(reply: string, movementId: string | null): Promise<string> {
+    if (movementId) {
       const warnings = await this.savings.warnings({ names: true });
       if (warnings.length > 0) {
         const detailed = [reply, ...warnings].join('\n\n');
